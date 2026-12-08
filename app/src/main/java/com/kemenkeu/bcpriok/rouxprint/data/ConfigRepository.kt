@@ -3,6 +3,7 @@ package com.kemenkeu.bcpriok.rouxprint.data
 import android.content.Context
 import com.kemenkeu.bcpriok.rouxprint.network.PrinterConnectionConfig
 import com.kemenkeu.bcpriok.rouxprint.network.PrinterConnectionMode
+import com.kemenkeu.bcpriok.rouxprint.service.RouxPrintService
 
 class ConfigRepository(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -31,6 +32,7 @@ class ConfigRepository(context: Context) {
             .putString(KEY_HOSTNAME, config.hostname.trim())
             .putString(KEY_USER, config.userName.trim())
             .apply()
+        RouxPrintService.notifyConfigChanged()
     }
 
     companion object {

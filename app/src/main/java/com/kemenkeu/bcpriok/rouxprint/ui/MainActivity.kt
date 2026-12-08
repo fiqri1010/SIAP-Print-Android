@@ -532,7 +532,10 @@ private fun RouxDashboardScreen() {
                         printers.forEach { p ->
                             val selected = printerName.equals(p.name, ignoreCase = true)
                             Surface(
-                                onClick = { printerName = p.name },
+                                onClick = {
+                                    printerName = p.name
+                                    repo.save(currentConfig())
+                                },
                                 shape = RoundedCornerShape(8.dp),
                                 color = if (selected) RouxColors.PrimarySoft else RouxColors.SurfaceSubtle,
                                 border = BorderStroke(

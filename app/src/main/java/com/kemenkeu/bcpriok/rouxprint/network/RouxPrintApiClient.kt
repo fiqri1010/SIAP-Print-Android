@@ -1,15 +1,26 @@
 package com.kemenkeu.bcpriok.rouxprint.network
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class RemotePrinterInfo(
     val name: String,
@@ -61,6 +72,45 @@ class RouxPrintApiClient {
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
+    private data class HttpTextResponse(
+        val code: Int,
+        val isSuccessful: Boolean,
+        val body: String
+    )
+
+    private suspend fun OkHttpClient.executeText(request: Request): HttpTextResponse =
+        suspendCancellableCoroutine { cont ->
+            val call = newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val result = try {
+                            HttpTextResponse(
+                                code = resp.code,
+                                isSuccessful = resp.isSuccessful,
+                                body = resp.body?.string().orEmpty()
+                            )
+                        } catch (e: Exception) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(e)
+                            }
+                            return
+                        }
+                        if (cont.isActive) {
+                            cont.resume(result)
+                        }
+                    }
+                }
+            })
+        }
+
     suspend fun probeServer(config: PrinterConnectionConfig): ServerProbeResult = withContext(Dispatchers.IO) {
         val candidates = config.candidateBaseUrls()
         if (candidates.isEmpty()) {
@@ -70,69 +120,142 @@ class RouxPrintApiClient {
             )
         }
 
-        val errors = mutableListOf<String>()
-        for ((mode, baseUrl) in candidates) {
-            try {
-                val infoReq = Request.Builder().url("$baseUrl/info").get().build()
-                probeClient.newCall(infoReq).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        errors += "${mode.label}: HTTP ${resp.code}"
-                        return@use
-                    }
-                    val bodyStr = resp.body?.string().orEmpty()
-                    val obj = JSONObject(bodyStr)
-                    val hostname = obj.optString("hostname", config.hostname)
-                    val version = obj.optString("version", "")
-                    val selectedPrinter = obj.optString("selectedPrinter", config.printerName)
-                    val printers = fetchPrintersInternal(baseUrl)
-
-                    return@withContext ServerProbeResult(
-                        online = true,
-                        baseUrl = baseUrl,
-                        modeUsed = mode,
-                        hostname = hostname,
-                        serverVersion = version,
-                        selectedPrinter = selectedPrinter,
-                        printers = printers
-                    )
-                }
-            } catch (e: Exception) {
-                errors += "${mode.label}: ${e.localizedMessage ?: "tidak dapat dijangkau"}"
+        if (candidates.size == 1) {
+            val (mode, baseUrl) = candidates[0]
+            val single = probeSingleCandidate(mode, baseUrl, config)
+            return@withContext if (single.online) {
+                single
+            } else {
+                ServerProbeResult(
+                    online = false,
+                    errorMessage = "PC SIAP Print tidak merespons (${single.errorMessage})"
+                )
             }
         }
 
-        ServerProbeResult(
-            online = false,
-            errorMessage = "PC SIAP Print tidak merespons (${errors.joinToString("; ")})"
-        )
-    }
-
-    private fun fetchPrintersInternal(baseUrl: String): List<RemotePrinterInfo> {
-        return try {
-            val req = Request.Builder().url("$baseUrl/printers").get().build()
-            probeClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
-                val arr = JSONArray(resp.body?.string().orEmpty())
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val name = o.optString("name", "").trim()
-                        if (name.isNotEmpty()) {
-                            add(
-                                RemotePrinterInfo(
-                                    name = name,
-                                    isDefault = o.optBoolean("is_default", false),
-                                    status = o.optString("status", "idle"),
-                                    statusDescription = o.optString("status_description", "Siap mencetak"),
-                                    isOffline = o.optBoolean("is_offline", false)
-                                )
-                            )
-                        }
-                    }
+        coroutineScope {
+            val channel = Channel<ServerProbeResult>(candidates.size)
+            val jobs = candidates.map { (mode, baseUrl) ->
+                launch {
+                    val result = probeSingleCandidate(mode, baseUrl, config)
+                    channel.trySend(result)
                 }
             }
+
+            val errors = mutableListOf<String>()
+            try {
+                repeat(candidates.size) {
+                    val res = channel.receive()
+                    if (res.online) {
+                        jobs.forEach { it.cancel() }
+                        return@coroutineScope res
+                    }
+                    if (res.errorMessage.isNotBlank()) {
+                        errors += res.errorMessage
+                    }
+                }
+            } finally {
+                jobs.forEach { it.cancel() }
+                channel.close()
+            }
+
+            ServerProbeResult(
+                online = false,
+                errorMessage = "PC SIAP Print tidak merespons (${errors.joinToString("; ")})"
+            )
+        }
+    }
+
+    private suspend fun probeSingleCandidate(
+        mode: PrinterConnectionMode,
+        baseUrl: String,
+        config: PrinterConnectionConfig
+    ): ServerProbeResult {
+        return try {
+            val infoReq = Request.Builder().url("$baseUrl/info").get().build()
+            val resp = probeClient.executeText(infoReq)
+            if (!resp.isSuccessful) {
+                return ServerProbeResult(
+                    online = false,
+                    errorMessage = "${mode.label}: HTTP ${resp.code}"
+                )
+            }
+
+            val obj = JSONObject(resp.body)
+            val hostname = obj.optString("hostname", config.hostname)
+            val version = obj.optString("version", "")
+            val selectedPrinter = obj.optString("selectedPrinter").takeIf { it.isNotBlank() }
+                ?: obj.optString("selected_printer").takeIf { it.isNotBlank() }
+                ?: obj.optString("printer").takeIf { it.isNotBlank() }
+                ?: config.printerName
+            val printers = fetchPrintersInternal(baseUrl)
+
+            ServerProbeResult(
+                online = true,
+                baseUrl = baseUrl,
+                modeUsed = mode,
+                hostname = hostname,
+                serverVersion = version,
+                selectedPrinter = selectedPrinter,
+                printers = printers
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ServerProbeResult(
+                online = false,
+                errorMessage = "${mode.label}: ${e.localizedMessage ?: "tidak dapat dijangkau"}"
+            )
+        }
+    }
+
+    private suspend fun fetchPrintersInternal(baseUrl: String): List<RemotePrinterInfo> {
+        return try {
+            val req = Request.Builder().url("$baseUrl/printers").get().build()
+            val resp = probeClient.executeText(req)
+            if (!resp.isSuccessful) return emptyList()
+            parsePrintersJson(resp.body)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    private fun parsePrintersJson(body: String): List<RemotePrinterInfo> {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val arr = when {
+            trimmed.startsWith("[") -> JSONArray(trimmed)
+            trimmed.startsWith("{") -> {
+                val root = JSONObject(trimmed)
+                root.optJSONArray("printers") ?: root.optJSONArray("data") ?: return emptyList()
+            }
+            else -> return emptyList()
+        }
+
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name", "").trim()
+                if (name.isNotEmpty()) {
+                    val isDefault = if (o.has("is_default")) o.optBoolean("is_default", false) else o.optBoolean("isDefault", false)
+                    val statusDesc = o.optString("status_description").takeIf { it.isNotBlank() }
+                        ?: o.optString("statusDescription").takeIf { it.isNotBlank() }
+                        ?: "Siap mencetak"
+                    val isOffline = if (o.has("is_offline")) o.optBoolean("is_offline", false) else o.optBoolean("isOffline", false)
+                    add(
+                        RemotePrinterInfo(
+                            name = name,
+                            isDefault = isDefault,
+                            status = o.optString("status", "idle"),
+                            statusDescription = statusDesc,
+                            isOffline = isOffline
+                        )
+                    )
+                }
+            }
         }
     }
 
