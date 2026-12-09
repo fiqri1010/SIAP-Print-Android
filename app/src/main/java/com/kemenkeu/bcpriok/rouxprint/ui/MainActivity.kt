@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
@@ -13,6 +14,18 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +53,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
@@ -70,15 +84,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import com.kemenkeu.bcpriok.rouxprint.BuildConfig
 import com.kemenkeu.bcpriok.rouxprint.data.ConfigRepository
 import com.kemenkeu.bcpriok.rouxprint.network.PrintHistoryItem
@@ -95,9 +113,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private const val TAILSCALE_DOWNLOAD_URL = "https://play.google.com/store/apps/details?id=com.tailscale.ipn"
+private const val SIAP_PRINT_PC_DOWNLOAD_URL = "https://www.mediafire.com/file/iu9u4td7zs5dj4x/SIAP-Print-Tailscale-v2.3.6-Setup.exe/file"
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = true
+        }
         setContent {
             RouxTheme {
                 RouxDashboardScreen()
@@ -131,6 +156,8 @@ private fun RouxDashboardScreen() {
     var history by remember { mutableStateOf<List<PrintHistoryItem>>(emptyList()) }
     var isTesting by remember { mutableStateOf(false) }
     var isTestPrinting by remember { mutableStateOf(false) }
+    var isRefreshingHistory by remember { mutableStateOf(false) }
+    var showManualFields by remember { mutableStateOf(!initial.hasAnyEndpoint()) }
 
     var showQrScanner by remember { mutableStateOf(false) }
     var showUpdateDialog by remember { mutableStateOf(false) }
@@ -171,6 +198,59 @@ private fun RouxDashboardScreen() {
         }
     }
 
+    fun refreshHistoryOnly() {
+        if (isRefreshingHistory) return
+        val cfg = currentConfig()
+        if (!cfg.hasAnyEndpoint()) {
+            Toast.makeText(context, "Atur koneksi server PC terlebih dahulu", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            isRefreshingHistory = true
+            try {
+                var baseUrl = probeResult?.takeIf { it.online && it.baseUrl.isNotBlank() }?.baseUrl.orEmpty()
+                if (baseUrl.isBlank()) {
+                    val res = apiClient.probeServer(cfg)
+                    probeResult = res
+                    if (res.online) {
+                        printers = res.printers
+                        if (res.hostname.isNotBlank()) hostname = res.hostname
+                        if (printerName.isBlank() && res.selectedPrinter.isNotBlank()) {
+                            printerName = res.selectedPrinter
+                        }
+                        baseUrl = res.baseUrl
+                    }
+                }
+                if (baseUrl.isNotBlank()) {
+                    history = apiClient.fetchHistory(baseUrl)
+                } else {
+                    Toast.makeText(context, "PC SIAP Print belum terhubung", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                isRefreshingHistory = false
+            }
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            Toast.makeText(context, "Tidak dapat membuka tautan unduhan", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun endpointSummary(): String {
+        val cfg = currentConfig()
+        val endpoint = when {
+            cfg.lanIp.isNotBlank() -> "${cfg.lanIp}:${cfg.port}"
+            cfg.tailscaleIp.isNotBlank() -> "${cfg.tailscaleIp}:${cfg.port}"
+            cfg.funnelUrl.isNotBlank() -> cfg.funnelUrl.removePrefix("https://").removePrefix("http://")
+            else -> "Belum ada alamat PC"
+        }
+        return "$endpoint • ${cfg.effectiveUserName()}"
+    }
+
     fun applyParsedConfig(parsed: PrinterConnectionConfig, sourceLabel: String) {
         mode = parsed.mode
         if (parsed.funnelUrl.isNotBlank()) funnelUrl = parsed.funnelUrl
@@ -179,6 +259,7 @@ private fun RouxDashboardScreen() {
         portText = parsed.port.toString()
         if (parsed.printerName.isNotBlank()) printerName = parsed.printerName
         if (parsed.hostname.isNotBlank()) hostname = parsed.hostname
+        showManualFields = false
 
         val saved = currentConfig()
         repo.save(saved)
@@ -208,97 +289,113 @@ private fun RouxDashboardScreen() {
         }
     }
 
+    val hasAnyEndpoint = funnelUrl.isNotBlank() || tailscaleIp.isNotBlank() || lanIp.isNotBlank()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(RouxColors.Canvas)
-            .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Header (Clean warm-white bar with subtle Roux identity, not all-red)
-        Surface(
-            color = RouxColors.Surface,
-            shadowElevation = 0.dp
+        // Top Header (Velvet crimson gradient spanning smoothly behind status bar)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(RouxColors.HeaderStart, RouxColors.HeaderEnd)
+                    )
+                )
+                .statusBarsPadding()
         ) {
-            Column {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(RouxColors.Primary),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Print,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = "Roux Print Service",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = RouxColors.Ink
-                            )
-                            Text(
-                                text = "v${BuildConfig.VERSION_NAME} • Android System Printer",
-                                fontSize = 12.sp,
-                                color = RouxColors.InkMuted
-                            )
-                        }
-                    }
-
-                    val hasUpdate = updateCheck?.hasUpdate == true
-                    Surface(
-                        onClick = {
-                            showUpdateDialog = true
-                            if (updateCheck == null) {
-                                scope.launch {
-                                    isCheckingUpdate = true
-                                    updateCheck = updater.checkForUpdate()
-                                    isCheckingUpdate = false
-                                }
-                            }
-                        },
-                        shape = RoundedCornerShape(20.dp),
-                        color = if (hasUpdate) RouxColors.PrimarySoft else RouxColors.SurfaceSubtle,
-                        border = BorderStroke(
-                            1.dp,
-                            if (hasUpdate) RouxColors.Primary.copy(alpha = 0.35f) else RouxColors.Border
-                        )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Color(0x26FFFFFF)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.SystemUpdate,
-                                contentDescription = "Update",
-                                tint = if (hasUpdate) RouxColors.Primary else RouxColors.InkMuted,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = if (hasUpdate) "Update v${updateCheck?.release?.version}" else "Update",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (hasUpdate) RouxColors.Primary else RouxColors.Ink
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Print,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Roux Print Service",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = RouxColors.HeaderText
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME} • Android System Printer",
+                            fontSize = 11.5.sp,
+                            color = RouxColors.HeaderSubtext
+                        )
                     }
                 }
-                HorizontalDivider(color = RouxColors.Border, thickness = 1.dp)
+
+                val hasUpdate = updateCheck?.hasUpdate == true
+                val updatePillBg by animateColorAsState(
+                    targetValue = if (hasUpdate) RouxColors.HeaderChipAlertBg else RouxColors.HeaderChipBg,
+                    animationSpec = tween(220),
+                    label = "updatePillBg"
+                )
+                val updatePillBorder by animateColorAsState(
+                    targetValue = if (hasUpdate) RouxColors.HeaderChipAlertBg else RouxColors.HeaderChipBorder,
+                    animationSpec = tween(220),
+                    label = "updatePillBorder"
+                )
+                val updatePillFg by animateColorAsState(
+                    targetValue = if (hasUpdate) RouxColors.Primary else RouxColors.HeaderText,
+                    animationSpec = tween(220),
+                    label = "updatePillFg"
+                )
+                Surface(
+                    onClick = {
+                        showUpdateDialog = true
+                        if (updateCheck == null) {
+                            scope.launch {
+                                isCheckingUpdate = true
+                                updateCheck = updater.checkForUpdate()
+                                isCheckingUpdate = false
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = updatePillBg,
+                    border = BorderStroke(1.dp, updatePillBorder)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = "Update",
+                            tint = updatePillFg,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (hasUpdate) "Update v${updateCheck?.release?.version}" else "Update",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = updatePillFg
+                        )
+                    }
+                }
             }
         }
 
@@ -306,93 +403,137 @@ private fun RouxDashboardScreen() {
             modifier = Modifier
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // CARD 1: Status & Aktivasi Layanan Cetak Android
-            RouxCard(title = "STATUS & LAYANAN CETAK ANDROID") {
-                val isOnline = probeResult?.online == true
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isTesting -> RouxColors.Warning
-                                        isOnline -> RouxColors.Success
-                                        else -> RouxColors.InkMuted
-                                    }
-                                )
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column {
-                            Text(
-                                text = when {
-                                    isTesting -> "Memeriksa koneksi ke PC..."
-                                    isOnline -> "Terhubung ke ${probeResult?.hostname?.ifBlank { "PC SIAP Print" }}"
-                                    currentConfig().hasAnyEndpoint() -> "Belum terhubung ke PC"
-                                    else -> "Belum terhubung — pindai QR dari PC"
-                                },
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = RouxColors.Ink
-                            )
-                            val subText = when {
-                                isOnline -> "Via ${probeResult?.modeUsed?.label} • Printer: ${printerName.ifBlank { probeResult?.selectedPrinter ?: "-" }}"
-                                probeResult != null && !probeResult!!.online -> probeResult!!.errorMessage
-                                else -> "Aktifkan Roux Print Service di Pengaturan Cetak Android"
+            RouxCard(
+                title = "STATUS LAYANAN",
+                trailing = {
+                    Surface(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
+                            }.onFailure {
+                                Toast.makeText(context, "Buka Pengaturan HP → Koneksi → Pencetakan", Toast.LENGTH_LONG).show()
                             }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = RouxColors.PrimarySoft,
+                        border = BorderStroke(1.dp, RouxColors.Primary.copy(alpha = 0.4f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = null,
+                                tint = RouxColors.PrimaryDark,
+                                modifier = Modifier.size(13.dp)
+                            )
                             Text(
-                                text = subText,
-                                fontSize = 12.sp,
-                                color = RouxColors.InkMuted,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                                text = "Pengaturan Cetak",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = RouxColors.PrimaryDark
                             )
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_PRINT_SETTINGS))
-                        }.onFailure {
-                            Toast.makeText(context, "Buka Pengaturan HP → Koneksi → Pencetakan", Toast.LENGTH_LONG).show()
-                        }
+            ) {
+                val isOnline = probeResult?.online == true
+                val statusDotColor by animateColorAsState(
+                    targetValue = when {
+                        isTesting -> RouxColors.Warning
+                        isOnline -> RouxColors.Success
+                        else -> RouxColors.InkMuted
                     },
+                    animationSpec = tween(220),
+                    label = "statusDotColor"
+                )
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, RouxColors.Primary.copy(alpha = 0.45f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = RouxColors.PrimarySoft,
-                        contentColor = RouxColors.PrimaryDark
-                    ),
-                    contentPadding = PaddingValues(vertical = 11.dp, horizontal = 14.dp)
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Aktifkan di Pengaturan Cetak Android",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when {
+                                isTesting -> "Memeriksa koneksi ke PC..."
+                                isOnline -> "Terhubung ke ${probeResult?.hostname?.ifBlank { "PC SIAP Print" }}"
+                                hasAnyEndpoint -> "Belum terhubung ke PC"
+                                else -> "Belum terhubung — pindai QR dari PC"
+                            },
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = RouxColors.Ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val subText = when {
+                            isOnline -> "Via ${probeResult?.modeUsed?.label} • Printer: ${printerName.ifBlank { probeResult?.selectedPrinter ?: "-" }}"
+                            probeResult != null && !probeResult!!.online -> probeResult!!.errorMessage
+                            else -> "Aktifkan Roux Print Service di Pengaturan Cetak"
+                        }
+                        Text(
+                            text = subText,
+                            fontSize = 11.5.sp,
+                            color = RouxColors.InkMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
             // CARD 2: Koneksi Cepat via QR & Pengaturan Server PC
-            RouxCard(title = "PENGATURAN SERVER PC (SIAP-PRINT-TAILSCALE)") {
+            val chevronRotation by animateFloatAsState(
+                targetValue = if (showManualFields) 180f else 0f,
+                animationSpec = tween(220, easing = FastOutSlowInEasing),
+                label = "chevronRotation"
+            )
+            RouxCard(
+                title = "SERVER PC (SIAP-PRINT)",
+                trailing = {
+                    Surface(
+                        onClick = { showManualFields = !showManualFields },
+                        shape = RoundedCornerShape(8.dp),
+                        color = RouxColors.SurfaceSubtle
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = RouxColors.InkMuted,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .rotate(chevronRotation)
+                            )
+                            Text(
+                                text = if (showManualFields) "Tutup" else "Manual",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = RouxColors.Ink
+                            )
+                        }
+                    }
+                }
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = {
@@ -406,17 +547,19 @@ private fun RouxDashboardScreen() {
                                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                             }
                         },
-                        modifier = Modifier.weight(1.25f),
-                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = RouxColors.Primary,
                             contentColor = Color.White
                         ),
-                        contentPadding = PaddingValues(vertical = 12.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                     ) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Scan QR dari PC", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scan QR PC", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1)
                     }
 
                     OutlinedButton(
@@ -429,48 +572,58 @@ private fun RouxDashboardScreen() {
                                 Toast.makeText(context, "Clipboard tidak berisi JSON/alamat SIAP Print yang valid", Toast.LENGTH_SHORT).show()
                             }
                         },
-                        modifier = Modifier.weight(0.95f),
-                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
                         border = BorderStroke(1.dp, RouxColors.Border),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = RouxColors.Ink),
-                        contentPadding = PaddingValues(vertical = 12.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                     ) {
-                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Tempel", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Tempel", fontWeight = FontWeight.Medium, fontSize = 12.5.sp, maxLines = 1)
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(7.dp))
 
                 // Mode selector
-                Text("Jalur Koneksi", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = RouxColors.InkMuted)
-                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(9.dp))
                         .background(RouxColors.SurfaceSubtle)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        .padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     PrinterConnectionMode.entries.forEach { m ->
                         val selected = mode == m
+                        val tabBg by animateColorAsState(
+                            targetValue = if (selected) RouxColors.Primary else Color.Transparent,
+                            animationSpec = tween(180),
+                            label = "modeTabBg_${m.name}"
+                        )
+                        val tabFg by animateColorAsState(
+                            targetValue = if (selected) Color.White else RouxColors.InkMuted,
+                            animationSpec = tween(180),
+                            label = "modeTabFg_${m.name}"
+                        )
                         Surface(
                             onClick = { mode = m },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (selected) RouxColors.Primary else Color.Transparent,
+                            shape = RoundedCornerShape(7.dp),
+                            color = tabBg,
                             modifier = Modifier.weight(1f)
                         ) {
                             Box(
-                                modifier = Modifier.padding(vertical = 8.dp),
+                                modifier = Modifier.padding(vertical = 6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
                                     text = m.label,
                                     fontSize = 11.5.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (selected) Color.White else RouxColors.InkMuted,
+                                    color = tabFg,
                                     maxLines = 1
                                 )
                             }
@@ -478,97 +631,155 @@ private fun RouxDashboardScreen() {
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(7.dp))
 
-                RouxTextField(
-                    value = funnelUrl,
-                    onValueChange = { funnelUrl = it },
-                    label = "URL Tailscale Funnel (HTTPS)",
-                    placeholder = "https://nama-pc.tailnet.ts.net"
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                RouxTextField(
-                    value = tailscaleIp,
-                    onValueChange = { tailscaleIp = it },
-                    label = "IP Tailscale PC",
-                    placeholder = "100.x.x.x"
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(modifier = Modifier.weight(1.8f)) {
-                        RouxTextField(
-                            value = lanIp,
-                            onValueChange = { lanIp = it },
-                            label = "IP Lokal / Wi-Fi PC",
-                            placeholder = "192.168.x.x"
-                        )
+                AnimatedVisibility(
+                    visible = !showManualFields,
+                    enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = FastOutSlowInEasing))
+                ) {
+                    Surface(
+                        onClick = { showManualFields = true },
+                        shape = RoundedCornerShape(8.dp),
+                        color = RouxColors.SurfaceSubtle,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = endpointSummary(),
+                                fontSize = 11.5.sp,
+                                color = RouxColors.InkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Edit",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = RouxColors.Primary
+                            )
+                        }
                     }
-                    Box(modifier = Modifier.weight(0.9f)) {
+                }
+
+                AnimatedVisibility(
+                    visible = showManualFields,
+                    enter = fadeIn(tween(180)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = FastOutSlowInEasing))
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         RouxTextField(
-                            value = portText,
-                            onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                            label = "Port",
-                            placeholder = "1234",
-                            keyboardType = KeyboardType.Number
+                            value = funnelUrl,
+                            onValueChange = { funnelUrl = it },
+                            label = "URL Tailscale Funnel (HTTPS)",
+                            placeholder = "https://nama-pc.tailnet.ts.net"
+                        )
+                        RouxTextField(
+                            value = tailscaleIp,
+                            onValueChange = { tailscaleIp = it },
+                            label = "IP Tailscale PC",
+                            placeholder = "100.x.x.x"
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(modifier = Modifier.weight(1.8f)) {
+                                RouxTextField(
+                                    value = lanIp,
+                                    onValueChange = { lanIp = it },
+                                    label = "IP Lokal / Wi-Fi PC",
+                                    placeholder = "192.168.x.x"
+                                )
+                            }
+                            Box(modifier = Modifier.weight(0.9f)) {
+                                RouxTextField(
+                                    value = portText,
+                                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = "Port",
+                                    placeholder = "1234",
+                                    keyboardType = KeyboardType.Number
+                                )
+                            }
+                        }
+                        RouxTextField(
+                            value = userName,
+                            onValueChange = { userName = it },
+                            label = "Nama User (Riwayat PC)",
+                            placeholder = currentConfig().effectiveUserName()
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                RouxTextField(
-                    value = userName,
-                    onValueChange = { userName = it },
-                    label = "Nama User (Tampil di Riwayat PC)",
-                    placeholder = currentConfig().effectiveUserName()
-                )
 
-                if (printers.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("Pilih Printer Default", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = RouxColors.InkMuted)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        printers.forEach { p ->
-                            val selected = printerName.equals(p.name, ignoreCase = true)
-                            Surface(
-                                onClick = {
-                                    printerName = p.name
-                                    repo.save(currentConfig())
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (selected) RouxColors.PrimarySoft else RouxColors.SurfaceSubtle,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (selected) RouxColors.Primary else RouxColors.Border
+                AnimatedVisibility(
+                    visible = printers.isNotEmpty(),
+                    enter = fadeIn(tween(200)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(150)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
+                ) {
+                    Column {
+                        Spacer(modifier = Modifier.height(7.dp))
+                        Text("Printer Default", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = RouxColors.InkMuted)
+                        Spacer(modifier = Modifier.height(5.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            printers.forEach { p ->
+                                val selected = printerName.equals(p.name, ignoreCase = true)
+                                val chipBg by animateColorAsState(
+                                    targetValue = if (selected) RouxColors.PrimarySoft else RouxColors.SurfaceSubtle,
+                                    animationSpec = tween(180),
+                                    label = "chipBg"
                                 )
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                val chipBorder by animateColorAsState(
+                                    targetValue = if (selected) RouxColors.Primary else RouxColors.Border,
+                                    animationSpec = tween(180),
+                                    label = "chipBorder"
+                                )
+                                val chipFg by animateColorAsState(
+                                    targetValue = if (selected) RouxColors.PrimaryDark else RouxColors.Ink,
+                                    animationSpec = tween(180),
+                                    label = "chipFg"
+                                )
+                                Surface(
+                                    onClick = {
+                                        printerName = p.name
+                                        repo.save(currentConfig())
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = chipBg,
+                                    border = BorderStroke(1.dp, chipBorder)
                                 ) {
-                                    if (selected) {
-                                        Icon(
-                                            Icons.Default.CheckCircle,
-                                            contentDescription = null,
-                                            tint = RouxColors.Primary,
-                                            modifier = Modifier.size(14.dp)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        if (selected) {
+                                            Icon(
+                                                Icons.Default.CheckCircle,
+                                                contentDescription = null,
+                                                tint = RouxColors.Primary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = p.name,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = chipFg
                                         )
                                     }
-                                    Text(
-                                        text = p.name,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) RouxColors.PrimaryDark else RouxColors.Ink
-                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -581,23 +792,26 @@ private fun RouxDashboardScreen() {
                             Toast.makeText(context, "Pengaturan disimpan", Toast.LENGTH_SHORT).show()
                             runProbeAndHistory(cfg)
                         },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = RouxColors.Ink,
+                            containerColor = RouxColors.ActionDark,
                             contentColor = Color.White
-                        )
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                     ) {
                         if (isTesting) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 color = Color.White,
                                 strokeWidth = 2.dp
                             )
                         } else {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Simpan & Uji", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Simpan & Uji", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
 
@@ -628,82 +842,205 @@ private fun RouxDashboardScreen() {
                                 }
                             }
                         },
-                        enabled = !isTestPrinting && currentConfig().hasAnyEndpoint(),
-                        modifier = Modifier.weight(0.95f),
-                        shape = RoundedCornerShape(10.dp),
+                        enabled = !isTestPrinting && hasAnyEndpoint,
+                        modifier = Modifier
+                            .weight(0.95f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
                         border = BorderStroke(1.dp, RouxColors.Border),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = RouxColors.Primary)
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = RouxColors.Surface,
+                            contentColor = RouxColors.Primary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                     ) {
                         if (isTestPrinting) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 color = RouxColors.Primary,
                                 strokeWidth = 2.dp
                             )
                         } else {
-                            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Test Print", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Default.Print, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Test Print", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 }
             }
 
             // CARD 3: Riwayat Cetak PC Terbaru
-            if (history.isNotEmpty()) {
-                RouxCard(title = "RIWAYAT CETAK PC TERBARU") {
-                    history.take(6).forEachIndexed { idx, item ->
-                        if (idx > 0) {
-                            HorizontalDivider(
-                                color = RouxColors.Border.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Top
+            if (history.isNotEmpty() || probeResult?.online == true || hasAnyEndpoint) {
+                RouxCard(
+                    title = "RIWAYAT CETAK PC",
+                    trailing = {
+                        Surface(
+                            onClick = { refreshHistoryOnly() },
+                            enabled = !isRefreshingHistory,
+                            shape = RoundedCornerShape(8.dp),
+                            color = RouxColors.SurfaceSubtle,
+                            border = BorderStroke(1.dp, RouxColors.Border)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.filename,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = RouxColors.Ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val meta = buildString {
-                                    if (item.user.isNotBlank()) append("${item.user} • ")
-                                    append(item.time)
-                                    append(" • ${item.pages} hal")
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (isRefreshingHistory) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        color = RouxColors.Primary,
+                                        strokeWidth = 1.8.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Refresh riwayat",
+                                        tint = RouxColors.Primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                 }
                                 Text(
-                                    text = meta,
+                                    text = "Refresh",
                                     fontSize = 11.5.sp,
-                                    color = RouxColors.InkMuted
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = RouxColors.Ink
                                 )
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val ok = item.status.equals("SUKSES", ignoreCase = true)
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = if (ok) RouxColors.SuccessSoft else RouxColors.DangerSoft
-                            ) {
-                                Text(
-                                    text = item.status,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (ok) RouxColors.Success else RouxColors.Danger,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        }
+                    }
+                ) {
+                    if (history.isEmpty()) {
+                        Text(
+                            text = if (probeResult?.online == true) {
+                                "Belum ada riwayat cetak di PC."
+                            } else {
+                                "Tekan Refresh untuk memuat riwayat cetak PC."
+                            },
+                            fontSize = 12.sp,
+                            color = RouxColors.InkMuted
+                        )
+                    } else {
+                        history.take(5).forEachIndexed { idx, item ->
+                            if (idx > 0) {
+                                HorizontalDivider(
+                                    color = RouxColors.Border.copy(alpha = 0.7f),
+                                    modifier = Modifier.padding(vertical = 5.dp)
                                 )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.filename,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = RouxColors.Ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val meta = buildString {
+                                        if (item.user.isNotBlank()) append("${item.user} • ")
+                                        append(item.time)
+                                        append(" • ${item.pages} hal")
+                                    }
+                                    Text(
+                                        text = meta,
+                                        fontSize = 11.5.sp,
+                                        color = RouxColors.InkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                val ok = item.status.equals("SUKSES", ignoreCase = true)
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (ok) RouxColors.SuccessSoft else RouxColors.DangerSoft
+                                ) {
+                                    Text(
+                                        text = item.status,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (ok) RouxColors.Success else RouxColors.Danger,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            // CARD 4: Unduh Aplikasi Pendukung (Tailscale Android & SIAP-Print-Tailscale PC)
+            RouxCard(title = "UNDUH APLIKASI PENDUKUNG") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { openExternalUrl(TAILSCALE_DOWNLOAD_URL) },
+                        modifier = Modifier
+                            .weight(0.8f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, RouxColors.MicroSlateBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = RouxColors.MicroSlateBg,
+                            contentColor = RouxColors.MicroSlate
+                        ),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            tint = RouxColors.MicroSlate,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Tailscale",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { openExternalUrl(SIAP_PRINT_PC_DOWNLOAD_URL) },
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .height(38.dp),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, RouxColors.Primary.copy(alpha = 0.4f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = RouxColors.PrimarySoft,
+                            contentColor = RouxColors.PrimaryDark
+                        ),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "SIAP-Print-Tailscale",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 
@@ -868,23 +1205,39 @@ private fun RouxDashboardScreen() {
 @Composable
 private fun RouxCard(
     title: String,
+    trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ),
         shape = RoundedCornerShape(14.dp),
         color = RouxColors.Surface,
+        shadowElevation = 1.dp,
         border = BorderStroke(1.dp, RouxColors.Border)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = title,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.6.sp,
-                color = RouxColors.InkMuted
-            )
-            Spacer(modifier = Modifier.height(10.dp))
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp,
+                    color = RouxColors.InkMuted
+                )
+                trailing?.invoke()
+            }
+            Spacer(modifier = Modifier.height(7.dp))
             content()
         }
     }
@@ -901,11 +1254,12 @@ private fun RouxTextField(
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label, fontSize = 12.sp) },
-        placeholder = { Text(placeholder, fontSize = 13.sp, color = RouxColors.InkMuted.copy(alpha = 0.65f)) },
+        textStyle = TextStyle(fontSize = 13.sp, color = RouxColors.Ink),
+        label = { Text(label, fontSize = 11.5.sp) },
+        placeholder = { Text(placeholder, fontSize = 12.5.sp, color = RouxColors.InkMuted.copy(alpha = 0.65f)) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(9.dp),
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = RouxColors.Primary,
             unfocusedBorderColor = RouxColors.Border,

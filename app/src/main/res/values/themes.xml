@@ -1,7 +1,7 @@
 <resources>
     <style name="Theme.RouxPrint" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:statusBarColor">#FAF8F7</item>
-        <item name="android:navigationBarColor">#FAF8F7</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#821928</item>
+        <item name="android:navigationBarColor">#F5E9EC</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>
